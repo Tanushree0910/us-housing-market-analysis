@@ -15,11 +15,16 @@ import shellparse
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 GIT_WRITES = {"commit", "merge", "rebase", "cherry-pick", "revert", "am", "reset", "push"}
 FORCE_FLAGS = {"-f", "--force", "--force-with-lease", "--force-if-includes"}
-SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+SHELLS = shellparse.SHELLS
 GITHUB_FILE_WRITES = {"mcp__github__create_or_update_file", "mcp__github__push_files",
                       "mcp__github__delete_file"}
 GITHUB_MERGES = {"mcp__github__merge_pull_request", "mcp__github__enable_pr_auto_merge"}
 FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{")
+# REST endpoints that merge: PUT .../pulls/<n>/merge and POST .../merges (BUG-007).
+GH_API_MERGE_PATH = re.compile(r"(?:^|/)(?:pulls/[^/?#]+/merge|merges)/?(?:[?#]|$)")
+# GraphQL mutations that merge or turn on auto-merge.
+GH_API_MERGE_MUTATION = re.compile(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")
+GH_API_FIELD_OPTIONS = {"-f", "-F", "--field", "--raw-field", "--input"}
 
 
 def _answer(kind: str, reason: str) -> dict:
@@ -186,12 +191,44 @@ def _check_other(command: str, args: list[str], segment: list[str]) -> tuple[str
         return "deny", "Writing to a disk device can erase the computer and is blocked (CONSTITUTION.md Article 7)."
     if command == "gh" and args[:2] == ["repo", "delete"]:
         return "deny", "Deleting the GitHub repository is blocked (CONSTITUTION.md Article 7)."
-    if command == "gh" and args[:2] == ["pr", "merge"]:
+    if command == "gh" and (args[:2] == ["pr", "merge"] or (args[:1] == ["api"] and _gh_api_merges(args[1:]))):
         return "ask", ("Merging happens only when the owner asks (CONSTITUTION.md Article 5). "
                        "Approve only if you asked for this merge.")
     if command == "chmod" and any(f in {"-R", "--recursive"} for f in args) and "777" in args:
         return "deny", "'chmod -R 777' makes everything writable by anyone and is blocked (CONSTITUTION.md Article 7)."
     return None
+
+
+def _gh_api_merges(args: list[str]) -> bool:
+    """True when `gh api <args>` merges a pull request or branch, or turns on auto-merge.
+
+    A merge endpoint read with GET (`gh api repos/o/r/pulls/5/merge` checks whether
+    the PR is merged) is not a merge. gh sends GET unless -X/--method says otherwise
+    or fields are given, which make it POST.
+    """
+    method, endpoint, has_fields, i = "", "", False, 0
+    while i < len(args):
+        arg = args[i]
+        if arg in {"-X", "--method"}:
+            method = args[i + 1] if i + 1 < len(args) else ""
+            i += 2
+            continue
+        if arg.startswith("--method="):
+            method = arg.partition("=")[2]
+        elif arg.startswith("-X") and len(arg) > 2:
+            method = arg[2:]
+        elif arg in GH_API_FIELD_OPTIONS or arg.startswith(("--field=", "--raw-field=", "--input=")) \
+                or (arg[:2] in {"-f", "-F"} and len(arg) > 2):
+            has_fields = True
+            if arg in GH_API_FIELD_OPTIONS:
+                i += 1  # the field or file
+        elif not arg.startswith("-") and not endpoint:
+            endpoint = arg
+        i += 1
+    if endpoint == "graphql":
+        return any(GH_API_MERGE_MUTATION.search(a) for a in args)
+    method = (method or ("POST" if has_fields else "GET")).upper()
+    return method != "GET" and bool(GH_API_MERGE_PATH.search(endpoint))
 
 
 def _pipes_to_shell(line_tokens: list[str]) -> bool:
@@ -232,7 +269,9 @@ def _touched_by_command(project: Path, command: str, start_cwd: Path | None) -> 
 def _check_bash(project: Path, command: str, start_cwd: Path | None) -> dict | None:
     if FORK_BOMB.search(command):
         return _answer("deny", "This looks like a fork bomb and is blocked (CONSTITUTION.md Article 7).")
-    if any(_pipes_to_shell(line) for line in shellparse.command_lines(command)):
+    texts = [command] + [inner for _, words, _ in shellparse.iter_commands(project, command, start_cwd)
+                         if (inner := shellparse.wrapped_command(words)) is not None]
+    if any(_pipes_to_shell(line) for text in texts for line in shellparse.command_lines(text)):
         return _answer("deny", "Running a script straight from the internet is blocked "
                                "(CONSTITUTION.md Article 7). Download it, read it, then run it.")
     main = hooklib.main_checkout(project)

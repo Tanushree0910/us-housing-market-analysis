@@ -2,7 +2,9 @@
 
 Shared by guard.py (raw data) and git_guard.py (branches, worktrees, dangerous
 commands). It is a best-effort reader, not a full shell: anything it misses is
-still caught by the GitHub checks.
+still caught by the GitHub checks. Commands wrapped in `bash -c '...'`
+(or sh, zsh, dash, ksh, fish) and `eval` are read too (BUG-006,
+decision 0007).
 """
 import os
 import re
@@ -26,6 +28,12 @@ WRAPPER_VALUE_OPTIONS = {
     "timeout": {"-s", "-k"},
 }
 GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+# Shell options that take a value, so the value is not mistaken for the -c command.
+SHELL_VALUE_OPTIONS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+FISH_VALUE_OPTIONS = {"-C", "--init-command", "-d", "--debug", "-o", "--debug-output"}
+# How deep wrapped commands are read; a deeper one is judged as it stands.
+MAX_WRAP_DEPTH = 8
 
 
 GIT_BASH_DRIVE = re.compile(r"/([A-Za-z])(?=/|$)/?")
@@ -185,25 +193,70 @@ def redirect_targets(segment: list[str]) -> list[str]:
     return [segment[i + 1] for i, token in enumerate(segment[:-1]) if token in REDIRECTS]
 
 
+def wrapped_command(words: list[str]) -> str | None:
+    """The command text a shell runs for `bash -c '<text>'` or `eval <words>`, else None.
+
+    For a shell, `-c` (alone or in a group like `-lc`) means the first word after
+    the options is a command to run; fish also takes `--command`.
+    """
+    if not words:
+        return None
+    name = os.path.basename(words[0]).lower().removesuffix(".exe")
+    if name == "eval":
+        return " ".join(words[1:]) or None
+    if name not in SHELLS:
+        return None
+    value_options = FISH_VALUE_OPTIONS if name == "fish" else SHELL_VALUE_OPTIONS
+    runs_text, args = False, words[1:]
+    while args:
+        arg = args[0]
+        if arg == "--":
+            args = args[1:]
+            break
+        if arg in value_options:
+            args = args[2:]
+            continue
+        if arg.startswith("--command="):
+            return arg.partition("=")[2] or None
+        if arg == "--command" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]):
+            runs_text = True
+        elif arg[:1] not in "-+" or arg in {"-", "+"}:
+            break
+        args = args[1:]
+    return args[0] if runs_text and args else None
+
+
 def iter_commands(project: Path, command: str,
                   start_cwd: Path | None = None) -> Iterator[tuple[list[str], list[str], Path | None]]:
     """Yield (segment tokens, command words, folder it runs in) for each command.
 
     `cd` commands are followed, so later commands are judged in the right folder;
-    the `cd` itself is not yielded.
+    the `cd` itself is not yielded. A wrapped command (`bash -c '...'`, `eval ...`)
+    is yielded, then each command inside it. A `cd` inside `eval` carries on to
+    later commands, as in a shell; one inside `bash -c` stays in that shell.
     """
-    cwd = start_cwd
-    stack = []
+    yield from _walk(project, command, start_cwd, {"cwd": start_cwd, "stack": []}, 0)
+
+
+def _walk(project: Path, command: str, start_cwd: Path | None, state: dict,
+          depth: int) -> Iterator[tuple[list[str], list[str], Path | None]]:
     for line_tokens in command_lines(command):
         for segment in segments(line_tokens):
             words = command_words(segment)
             if words[:1] in (["cd"], ["pushd"]):
                 if words[0] == "pushd":
-                    stack.append(cwd)
+                    state["stack"].append(state["cwd"])
                 target = os.path.expandvars(words[1]) if len(words) > 1 else ""
-                cwd = absolute(project, target, cwd) if target and "$" not in target else start_cwd
+                state["cwd"] = (absolute(project, target, state["cwd"])
+                                if target and "$" not in target else start_cwd)
                 continue
             if words[:1] == ["popd"]:
-                cwd = stack.pop() if stack else start_cwd
+                state["cwd"] = state["stack"].pop() if state["stack"] else start_cwd
                 continue
-            yield segment, words, cwd
+            yield segment, words, state["cwd"]
+            inner = wrapped_command(words) if depth < MAX_WRAP_DEPTH else None
+            if inner is not None:
+                is_eval = os.path.basename(words[0]) == "eval"
+                inner_state = state if is_eval else {"cwd": state["cwd"], "stack": []}
+                yield from _walk(project, inner, start_cwd if is_eval else state["cwd"],
+                                 inner_state, depth + 1)
