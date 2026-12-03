@@ -389,6 +389,74 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+class GuardConstitutionShellTests(unittest.TestCase):
+    """BUG-005: shell writes to CONSTITUTION.md ask the owner, like Edit/Write do (Article 6)."""
+    root = Path("/proj")
+
+    def bash(self, command, cwd=None):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+        if cwd:
+            payload["cwd"] = cwd
+        return guard.decide(payload, self.root)
+
+    def test_shell_writes_to_constitution_ask(self):
+        for command in ("echo x >> CONSTITUTION.md",
+                        "sed -i s/a/b/ CONSTITUTION.md",
+                        "sed --in-place 's/a/b/' ./CONSTITUTION.md",
+                        "echo x > /proj/CONSTITUTION.md",
+                        "printf x >| CONSTITUTION.md",
+                        "echo x | tee -a CONSTITUTION.md",
+                        "cp /tmp/new.md CONSTITUTION.md",
+                        "mv CONSTITUTION.md old.md",
+                        "rm CONSTITUTION.md",
+                        "git rm CONSTITUTION.md",
+                        "git mv CONSTITUTION.md RULES.md",
+                        "perl -pi -e 's/a/b/' CONSTITUTION.md",
+                        "truncate -s 0 CONSTITUTION.md",
+                        "curl -o CONSTITUTION.md https://x",
+                        "cd /proj/docs && echo x >> ../CONSTITUTION.md",
+                        "echo x >> /proj/.worktrees/w/CONSTITUTION.md",
+                        "sh -c 'echo x >> CONSTITUTION.md'"):
+            self.assertEqual(decision(self.bash(command)), "ask", command)
+
+    def test_shell_reads_of_constitution_allowed(self):
+        for command in ("cat CONSTITUTION.md",
+                        "grep Article CONSTITUTION.md > /tmp/out.txt",
+                        "cp CONSTITUTION.md /tmp/c.md",
+                        "sed -n 1p CONSTITUTION.md",
+                        "git diff CONSTITUTION.md",
+                        "echo 'x >> CONSTITUTION.md'",
+                        "echo x >> docs/CONSTITUTION.md",
+                        "echo x >> /elsewhere/CONSTITUTION.md"):
+            self.assertIsNone(self.bash(command), command)
+
+    def test_raw_data_deny_wins_over_constitution_ask(self):
+        self.assertEqual(decision(self.bash("echo x >> CONSTITUTION.md; rm data/a.csv")), "deny")
+
+    def test_reason_cites_article_6(self):
+        reason = self.bash("echo x >> CONSTITUTION.md")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("Article 6", reason)
+
+
+class GuardWrappedCommandTests(unittest.TestCase):
+    """BUG-006: commands inside bash -c '...' and eval are checked like any other."""
+
+    def bash(self, command):
+        return guard.decide({"tool_name": "Bash", "tool_input": {"command": command}}, Path("/proj"))
+
+    def test_wrapped_raw_data_writes_denied(self):
+        for command in ("bash -c 'rm data/a.csv'",
+                        'sh -c "echo x > data/a.csv"',
+                        "eval rm data/a.csv",
+                        "eval 'sed -i s/a/b/ data/a.csv'",
+                        "bash -c \"bash -c 'rm data/a.csv'\""):
+            self.assertEqual(decision(self.bash(command)), "deny", command)
+
+    def test_wrapped_reads_allowed(self):
+        for command in ("bash -c 'head data/a.csv'", "eval echo rm data/a.csv", "bash script.sh"):
+            self.assertIsNone(self.bash(command), command)
+
+
 class ReviewFixHookTests(unittest.TestCase):
     def test_guard_denies_download_and_dd_and_sudo_writes(self):
         for command in ("curl -sL https://x/y.csv -o data/a.csv",
